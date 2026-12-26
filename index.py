@@ -1,7 +1,9 @@
 import asyncio
+import html
 import logging
 import os
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 from typing import Any, AsyncIterator
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -32,14 +34,12 @@ logger = logging.getLogger("stars_bot_vercel")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 PIARFLOW_API_KEY = os.environ["PIARFLOW_API_KEY"]
 DATABASE_URL = os.environ["DATABASE_URL"]
-
-# Придумайте случайные строки (32+ символа) для защиты вебхука Telegram и /api/setup
 TELEGRAM_WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
 SETUP_SECRET = os.environ["SETUP_SECRET"]
 
-# Поставьте "1", если бот добавлен в PiarFlow БЕЗ токена Telegram-бота
+# Ваш Telegram ID для получения заявок на вывод (необязательно, но удобно)
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 PIARFLOW_WITHOUT_TOKEN = os.getenv("PIARFLOW_WITHOUT_TOKEN", "0") == "1"
-MIN_WITHDRAW_STARS = int(os.getenv("MIN_WITHDRAW_STARS", "50"))
 MAX_SPONSORS_PER_REQUEST = 5
 
 # Экономика: 50 звёзд = 76 ₽ (1.52 ₽ за звезду), пользователю идёт 80% (минус 20%)
@@ -47,12 +47,31 @@ STAR_PRICE_RUB = Decimal("76") / Decimal("50")
 USER_SHARE = Decimal("0.80")
 
 
+# --- Каталог подарков ---
+@dataclass(frozen=True)
+class GiftItem:
+    key: str
+    emoji: str
+    title: str
+    stars: int
+
+
+GIFTS: tuple[GiftItem, ...] = (
+    GiftItem("bear", "🧸", "Мишка", 15),
+    GiftItem("heart", "💗", "Сердце", 15),
+    GiftItem("giftbox", "🎁", "Коробка", 25),
+    GiftItem("rose", "🌹", "Роза", 25),
+    GiftItem("cake", "🎂", "Торт", 50),
+    GiftItem("bouquet", "💐", "Букет", 50),
+    GiftItem("rocket", "🚀", "Ракета", 50),
+    GiftItem("trophy", "🏆", "Кубок", 100),
+    GiftItem("ring", "💍", "Кольцо", 100),
+)
+GIFTS_BY_KEY: dict[str, GiftItem] = {g.key: g for g in GIFTS}
+
+
 # --- Конвертация валюты ---
 def price_rub_to_star_hundredths(price_rub: float | int | str | Decimal) -> int:
-    """
-    Переводит рубли из поля price PiarFlow в сотые доли звезды с вычетом 20%
-    и округлением вниз. Пример: 1.5 ₽ -> 0.78 ⭐ -> 78.
-    """
     price = Decimal(str(price_rub))
     if price <= 0:
         return 0
@@ -67,10 +86,6 @@ def format_stars(hundredths: int) -> str:
 
 
 def sanitize_dsn(raw_dsn: str) -> str:
-    """
-    Убирает параметры вроде channel_binding (часто добавляет Neon),
-    которые могут вызывать ошибки в asyncpg.
-    """
     parsed = urlparse(raw_dsn)
     query_params = [
         (k, v)
@@ -80,14 +95,13 @@ def sanitize_dsn(raw_dsn: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(query_params)))
 
 
-# --- База данных (асинхронный PostgreSQL для Neon / Supabase) ---
+# --- База данных (асинхронный PostgreSQL / Neon) ---
 class Database:
     def __init__(self, dsn: str) -> None:
         self.dsn = sanitize_dsn(dsn)
 
     @asynccontextmanager
     async def connection(self) -> AsyncIterator[asyncpg.Connection]:
-        # statement_cache_size=0 обязателен для PgBouncer (Neon Pooler / Supabase Pooler)
         conn = await asyncpg.connect(
             dsn=self.dsn,
             statement_cache_size=0,
@@ -123,6 +137,23 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_user_tasks_lookup
                     ON user_tasks (user_id, status);
+
+                CREATE TABLE IF NOT EXISTS withdrawals (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    username TEXT NOT NULL,
+                    gift_key TEXT NOT NULL,
+                    gift_title TEXT NOT NULL,
+                    gift_emoji TEXT NOT NULL,
+                    stars INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', -- pending | processing | sent | rejected | error
+                    error_text TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    processed_at TIMESTAMPTZ
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_withdrawals_status
+                    ON withdrawals (status, created_at);
                 """
             )
 
@@ -141,9 +172,17 @@ class Database:
             )
             row = await conn.fetchrow(
                 """
-                SELECT balance_hundredths, completed_count, revoked_count
-                FROM users
-                WHERE user_id = $1
+                SELECT
+                    u.balance_hundredths,
+                    u.completed_count,
+                    u.revoked_count,
+                    COALESCE((
+                        SELECT COUNT(*)
+                        FROM withdrawals w
+                        WHERE w.user_id = u.user_id AND w.status IN ('pending', 'processing')
+                    ), 0) AS pending_withdrawals
+                FROM users u
+                WHERE u.user_id = $1
                 """,
                 user_id,
             )
@@ -151,15 +190,12 @@ class Database:
                 "balance_hundredths": 0,
                 "completed_count": 0,
                 "revoked_count": 0,
+                "pending_withdrawals": 0,
             }
 
     async def upsert_pending_tasks(
         self, user_id: int, items: list[tuple[str, int]]
     ) -> list[dict[str, Any]]:
-        """
-        Сохраняет пачку выданных заданий за одно подключение к БД.
-        Пропускает задания, которые уже были оплачены ранее.
-        """
         saved: list[dict[str, Any]] = []
         async with self.connection() as conn:
             async with conn.transaction():
@@ -209,10 +245,6 @@ class Database:
     async def apply_check_results(
         self, user_id: int, checked_sponsors: list[dict[str, Any]]
     ) -> tuple[int, int, int]:
-        """
-        За одну транзакцию обрабатывает ответ POST /sponsors/check.
-        Возвращает: (credited_total, credited_count, not_counted_count).
-        """
         credited_total = 0
         credited_count = 0
         not_counted_count = 0
@@ -267,9 +299,6 @@ class Database:
         return credited_total, credited_count, not_counted_count
 
     async def revoke_paid_task(self, user_id: int, offer_link: str) -> int:
-        """
-        Атомарно списывает награду за отписку. Возвращает списанные сотые (0, если не найдено).
-        """
         async with self.connection() as conn:
             async with conn.transaction():
                 reward = await conn.fetchval(
@@ -296,6 +325,85 @@ class Database:
                     user_id,
                 )
                 return int(reward)
+
+    async def create_withdrawal(
+        self, user_id: int, username: str, gift: GiftItem
+    ) -> dict[str, Any] | None:
+        """
+        Атомарно списывает стоимость подарка с баланса и создаёт заявку со статусом pending.
+        Возвращает словарь заявки или None, если недостаточно звёзд.
+        """
+        cost_hundredths = gift.stars * 100
+        async with self.connection() as conn:
+            async with conn.transaction():
+                new_balance = await conn.fetchval(
+                    """
+                    UPDATE users
+                    SET balance_hundredths = balance_hundredths - $1
+                    WHERE user_id = $2 AND balance_hundredths >= $1
+                    RETURNING balance_hundredths
+                    """,
+                    cost_hundredths,
+                    user_id,
+                )
+                if new_balance is None:
+                    return None
+
+                wd = await conn.fetchrow(
+                    """
+                    INSERT INTO withdrawals (user_id, username, gift_key, gift_title, gift_emoji, stars, status)
+                    VALUES ($1, $2, $3, $4, $5, $6, 'pending')
+                    RETURNING id, user_id, username, gift_key, gift_title, gift_emoji, stars
+                    """,
+                    user_id,
+                    username,
+                    gift.key,
+                    gift.title,
+                    gift.emoji,
+                    gift.stars,
+                )
+                result = dict(wd)
+                result["new_balance_hundredths"] = int(new_balance)
+                return result
+
+    async def mark_withdrawal_sent_manual(self, wd_id: int) -> dict[str, Any] | None:
+        async with self.connection() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE withdrawals
+                SET status = 'sent', error_text = NULL, processed_at = NOW()
+                WHERE id = $1 AND status IN ('pending', 'error')
+                RETURNING id, user_id, username, gift_title, gift_emoji, stars
+                """,
+                wd_id,
+            )
+            return dict(row) if row else None
+
+    async def reject_withdrawal_and_refund(self, wd_id: int) -> dict[str, Any] | None:
+        async with self.connection() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    UPDATE withdrawals
+                    SET status = 'rejected', processed_at = NOW()
+                    WHERE id = $1 AND status IN ('pending', 'error')
+                    RETURNING id, user_id, username, gift_title, gift_emoji, stars
+                    """,
+                    wd_id,
+                )
+                if not row:
+                    return None
+
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET balance_hundredths = balance_hundredths + $1
+                    WHERE user_id = $2
+                    """,
+                    int(row["stars"]) * 100,
+                    int(row["user_id"]),
+                )
+                return dict(row)
 
 
 # --- Клиент PiarFlow API ---
@@ -404,6 +512,60 @@ def tasks_inline_kb(tasks: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def gifts_catalog_kb() -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for gift in GIFTS:
+        row.append(
+            InlineKeyboardButton(
+                text=f"{gift.emoji} {gift.title} — {gift.stars} ⭐",
+                callback_data=f"wd_pick:{gift.key}",
+            )
+        )
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def gift_confirm_kb(gift_key: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Подтвердить вывод",
+                    callback_data=f"wd_confirm:{gift_key}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад к подаркам",
+                    callback_data="wd_menu",
+                )
+            ],
+        ]
+    )
+
+
+def admin_withdrawal_kb(wd_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Отправил вручную",
+                    callback_data=f"adm_done:{wd_id}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отклонить",
+                    callback_data=f"adm_reject:{wd_id}",
+                ),
+            ]
+        ]
+    )
+
+
 # --- Роутер aiogram 3 ---
 db = Database(DATABASE_URL)
 piarflow = PiarFlowClient(PIARFLOW_API_KEY)
@@ -416,7 +578,7 @@ async def cmd_start(message: Message) -> None:
         return
     await db.ensure_user(message.from_user.id)
     await message.answer(
-        "Привет! Подписывайся на спонсоров и зарабатывай Telegram Stars ⭐\n\n"
+        "Привет! Подписывайся на спонсоров и обменивай звёзды на подарки Telegram 🎁\n\n"
         "Нажми «🎯 Задания», чтобы получить доступные подписки.\n"
         "⚠️ Не отписывайся от каналов — за отписку звёзды списываются автоматически.",
         reply_markup=main_menu_kb(),
@@ -546,11 +708,30 @@ async def handle_balance(message: Message) -> None:
     if not message.from_user:
         return
     stats = await db.get_user_stats(message.from_user.id)
+    extra = (
+        f"\n⏳ Заявок на вывод в очереди: <b>{stats['pending_withdrawals']}</b>"
+        if stats["pending_withdrawals"] > 0
+        else ""
+    )
     await message.answer(
         f"💰 Ваш баланс: <b>{format_stars(stats['balance_hundredths'])} ⭐</b>\n"
         f"✅ Выполнено заданий: <b>{stats['completed_count']}</b>\n"
-        f"🔻 Списаний за отписки: <b>{stats['revoked_count']}</b>",
+        f"🔻 Списаний за отписки: <b>{stats['revoked_count']}</b>{extra}",
         parse_mode="HTML",
+    )
+
+
+def _withdraw_menu_text(balance_hundredths: int, username: str | None) -> str:
+    username_note = (
+        f"Получатель: <b>@{html.escape(username)}</b>"
+        if username
+        else "⚠️ Для получения подарка установите <b>@username</b> в настройках Telegram."
+    )
+    return (
+        f"🎁 <b>Вывод подарками Telegram</b>\n\n"
+        f"💰 Ваш баланс: <b>{format_stars(balance_hundredths)} ⭐</b>\n"
+        f"{username_note}\n\n"
+        "Выберите подарок:"
     )
 
 
@@ -559,21 +740,205 @@ async def handle_withdraw(message: Message) -> None:
     if not message.from_user:
         return
     stats = await db.get_user_stats(message.from_user.id)
-    balance_stars = stats["balance_hundredths"] // 100
+    await message.answer(
+        _withdraw_menu_text(stats["balance_hundredths"], message.from_user.username),
+        parse_mode="HTML",
+        reply_markup=gifts_catalog_kb(),
+    )
 
-    if balance_stars < MIN_WITHDRAW_STARS:
-        await message.answer(
-            f"Минимальная сумма вывода — <b>{MIN_WITHDRAW_STARS} ⭐</b>.\n"
-            f"Сейчас на балансе: <b>{format_stars(stats['balance_hundredths'])} ⭐</b>.",
-            parse_mode="HTML",
+
+@router.callback_query(F.data == "wd_menu")
+async def handle_withdraw_menu_cb(callback: CallbackQuery) -> None:
+    stats = await db.get_user_stats(callback.from_user.id)
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                _withdraw_menu_text(
+                    stats["balance_hundredths"], callback.from_user.username
+                ),
+                parse_mode="HTML",
+                reply_markup=gifts_catalog_kb(),
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("wd_pick:"))
+async def handle_withdraw_pick(callback: CallbackQuery) -> None:
+    gift_key = callback.data.split(":", 1)[1] if callback.data else ""
+    gift = GIFTS_BY_KEY.get(gift_key)
+    if not gift:
+        await callback.answer("Подарок не найден.", show_alert=True)
+        return
+
+    user = callback.from_user
+    if not user.username:
+        await callback.answer(
+            "Сначала задайте @username в настройках профиля Telegram — без него подарок нельзя доставить.",
+            show_alert=True,
         )
         return
 
-    await message.answer(
-        f"Доступно к выводу: <b>{balance_stars} ⭐</b>.\n"
-        "Подключите здесь создание заявки на вывод с проверкой холда.",
-        parse_mode="HTML",
-    )
+    stats = await db.get_user_stats(user.id)
+    need_hundredths = gift.stars * 100
+    if stats["balance_hundredths"] < need_hundredths:
+        missing = format_stars(need_hundredths - stats["balance_hundredths"])
+        await callback.answer(
+            f"Недостаточно звёзд. Не хватает ещё {missing} ⭐",
+            show_alert=True,
+        )
+        return
+
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"🎁 <b>Подтверждение вывода</b>\n\n"
+                f"Подарок: <b>{gift.emoji} {gift.title}</b>\n"
+                f"Стоимость: <b>{gift.stars} ⭐</b>\n"
+                f"Получатель: <b>@{html.escape(user.username)}</b>\n\n"
+                "Подтвердить заявку?",
+                parse_mode="HTML",
+                reply_markup=gift_confirm_kb(gift.key),
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("wd_confirm:"))
+async def handle_withdraw_confirm(callback: CallbackQuery, bot: Bot) -> None:
+    gift_key = callback.data.split(":", 1)[1] if callback.data else ""
+    gift = GIFTS_BY_KEY.get(gift_key)
+    if not gift:
+        await callback.answer("Подарок не найден.", show_alert=True)
+        return
+
+    user = callback.from_user
+    if not user.username:
+        await callback.answer(
+            "Укажите @username в настройках Telegram и попробуйте снова.",
+            show_alert=True,
+        )
+        return
+
+    wd = await db.create_withdrawal(user.id, user.username, gift)
+    if not wd:
+        await callback.answer("Недостаточно звёзд на балансе.", show_alert=True)
+        return
+
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"✅ <b>Заявка #{wd['id']} создана!</b>\n\n"
+                f"Подарок: <b>{gift.emoji} {gift.title} ({gift.stars} ⭐)</b>\n"
+                f"Получатель: <b>@{html.escape(user.username)}</b>\n"
+                f"Остаток баланса: <b>{format_stars(wd['new_balance_hundredths'])} ⭐</b>\n\n"
+                "Подарок придёт в ближайшую волну выплат. Как только отправим — бот пришлёт уведомление!",
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer("Заявка принята!")
+
+    # Уведомляем админа, если задан ADMIN_ID
+    if ADMIN_ID:
+        stats = await db.get_user_stats(user.id)
+        try:
+            await asyncio.wait_for(
+                bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(
+                        f"📥 <b>Новая заявка #{wd['id']}</b>\n\n"
+                        f"Подарок: <b>{gift.emoji} {gift.title} ({gift.stars} ⭐)</b>\n"
+                        f"Пользователь: @{html.escape(user.username)} (<code>{user.id}</code>)\n"
+                        f"Статистика: ✅ {stats['completed_count']} / 🔻 отписок: {stats['revoked_count']}\n\n"
+                        "Заявка уже в очереди для скрипта на ПК. При желании можно закрыть или отклонить вручную:"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=admin_withdrawal_kb(int(wd["id"])),
+                ),
+                timeout=3.0,
+            )
+        except Exception as e:
+            logger.debug("Could not notify admin about withdrawal #%s: %s", wd["id"], e)
+
+
+@router.callback_query(F.data.startswith("adm_done:"))
+async def handle_admin_done(callback: CallbackQuery, bot: Bot) -> None:
+    if not ADMIN_ID or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    wd_id = int(callback.data.split(":", 1)[1])
+    wd = await db.mark_withdrawal_sent_manual(wd_id)
+    if not wd:
+        await callback.answer("Заявка уже обработана или отправляется скриптом.", show_alert=True)
+        return
+
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"✅ Заявка #{wd_id} отмечена как отправленная вручную.\n"
+                f"{wd['gift_emoji']} {wd['gift_title']} ({wd['stars']} ⭐) → @{html.escape(wd['username'])}",
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
+
+    try:
+        await asyncio.wait_for(
+            bot.send_message(
+                chat_id=int(wd["user_id"]),
+                text=(
+                    f"🎉 Подарок <b>{wd['gift_emoji']} {wd['gift_title']}</b> "
+                    f"по заявке #{wd_id} отправлен! Проверьте ваш профиль Telegram."
+                ),
+                parse_mode="HTML",
+            ),
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+    await callback.answer("Отмечено как отправленное")
+
+
+@router.callback_query(F.data.startswith("adm_reject:"))
+async def handle_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
+    if not ADMIN_ID or callback.from_user.id != ADMIN_ID:
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    wd_id = int(callback.data.split(":", 1)[1])
+    wd = await db.reject_withdrawal_and_refund(wd_id)
+    if not wd:
+        await callback.answer("Заявка уже обработана.", show_alert=True)
+        return
+
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                f"❌ Заявка #{wd_id} отклонена, {wd['stars']} ⭐ возвращены пользователю @{html.escape(wd['username'])}.",
+                parse_mode="HTML",
+            )
+        except TelegramBadRequest:
+            pass
+
+    try:
+        await asyncio.wait_for(
+            bot.send_message(
+                chat_id=int(wd["user_id"]),
+                text=(
+                    f"❌ Заявка #{wd_id} ({wd['gift_emoji']} {wd['gift_title']}) отклонена.\n"
+                    f"На ваш баланс возвращено <b>{wd['stars']}.00 ⭐</b>."
+                ),
+                parse_mode="HTML",
+            ),
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+    await callback.answer("Заявка отклонена, звёзды возвращены")
 
 
 dp = Dispatcher()
@@ -594,18 +959,12 @@ async def setup_bot(
     request: Request,
     secret: str = Query(..., description="Значение SETUP_SECRET из Vercel Env"),
 ) -> dict[str, Any]:
-    """
-    Одноразовая инициализация после деплоя:
-    1. Создаёт таблицы в PostgreSQL.
-    2. Регистрирует вебхук Telegram с secret_token.
-    """
     if secret != SETUP_SECRET:
         raise HTTPException(status_code=403, detail="Invalid setup secret")
 
     await db.init_schema()
 
     base_url = str(request.base_url).rstrip("/")
-    # На Vercel за прокси base_url иногда приходит с http — принудительно ставим https
     if base_url.startswith("http://"):
         base_url = "https://" + base_url[len("http://") :]
 
@@ -656,7 +1015,6 @@ async def piarflow_webhook(request: Request) -> dict[str, bool]:
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    # Тестовый запрос при сохранении URL в боте PiarFlow
     if payload.get("test"):
         logger.info("Received PiarFlow test webhook")
         return {"ok": True}
@@ -670,8 +1028,6 @@ async def piarflow_webhook(request: Request) -> dict[str, bool]:
 
         revoked = await db.revoke_paid_task(tg_user_id, offer_link)
         if revoked > 0:
-            # На Vercel нельзя оставлять фоновые create_task после return —
-            # отправляем уведомление с коротким таймаутом ДО ответа PiarFlow.
             bot = Bot(token=BOT_TOKEN)
             try:
                 await asyncio.wait_for(
