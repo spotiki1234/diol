@@ -21,6 +21,7 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     Update,
+    User,
 )
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 
@@ -37,14 +38,20 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 TELEGRAM_WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
 SETUP_SECRET = os.environ["SETUP_SECRET"]
 
-# Ваш Telegram ID для получения заявок на вывод (необязательно, но удобно)
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 PIARFLOW_WITHOUT_TOKEN = os.getenv("PIARFLOW_WITHOUT_TOKEN", "0") == "1"
 MAX_SPONSORS_PER_REQUEST = 5
+ONBOARDING_SPONSORS_COUNT = 3
 
 # Экономика: 50 звёзд = 76 ₽ (1.52 ₽ за звезду), пользователю идёт 80% (минус 20%)
 STAR_PRICE_RUB = Decimal("76") / Decimal("50")
 USER_SHARE = Decimal("0.80")
+
+WELCOME_TEXT = (
+    "Привет! Подписывайся на спонсоров и обменивай звёзды на подарки Telegram 🎁\n\n"
+    "Нажми «🎯 Задания», чтобы получить доступные подписки.\n"
+    "⚠️ Не отписывайся от каналов — за отписку звёзды списываются автоматически."
+)
 
 
 # --- Каталог подарков ---
@@ -70,7 +77,7 @@ GIFTS: tuple[GiftItem, ...] = (
 GIFTS_BY_KEY: dict[str, GiftItem] = {g.key: g for g in GIFTS}
 
 
-# --- Конвертация валюты ---
+# --- Утилиты ---
 def price_rub_to_star_hundredths(price_rub: float | int | str | Decimal) -> int:
     price = Decimal(str(price_rub))
     if price <= 0:
@@ -83,6 +90,17 @@ def price_rub_to_star_hundredths(price_rub: float | int | str | Decimal) -> int:
 def format_stars(hundredths: int) -> str:
     value = Decimal(hundredths) / Decimal(100)
     return f"{value:.2f}"
+
+
+def plural_tasks(n: int) -> str:
+    if 11 <= n % 100 <= 19:
+        return "заданий"
+    last = n % 10
+    if last == 1:
+        return "задание"
+    if 2 <= last <= 4:
+        return "задания"
+    return "заданий"
 
 
 def sanitize_dsn(raw_dsn: str) -> str:
@@ -121,8 +139,18 @@ class Database:
                     balance_hundredths INTEGER NOT NULL DEFAULT 0,
                     completed_count INTEGER NOT NULL DEFAULT 0,
                     revoked_count INTEGER NOT NULL DEFAULT 0,
+                    onboarding_done BOOLEAN NOT NULL DEFAULT FALSE,
+                    onboarding_links TEXT[] NOT NULL DEFAULT '{}',
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+
+                -- Существующим пользователям ставим TRUE, а новым по умолчанию FALSE
+                ALTER TABLE users
+                    ADD COLUMN IF NOT EXISTS onboarding_done BOOLEAN NOT NULL DEFAULT TRUE;
+                ALTER TABLE users
+                    ALTER COLUMN onboarding_done SET DEFAULT FALSE;
+                ALTER TABLE users
+                    ADD COLUMN IF NOT EXISTS onboarding_links TEXT[] NOT NULL DEFAULT '{}';
 
                 CREATE TABLE IF NOT EXISTS user_tasks (
                     id BIGSERIAL PRIMARY KEY,
@@ -146,7 +174,7 @@ class Database:
                     gift_title TEXT NOT NULL,
                     gift_emoji TEXT NOT NULL,
                     stars INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending', -- pending | processing | sent | rejected | error
+                    status TEXT NOT NULL DEFAULT 'pending',
                     error_text TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     processed_at TIMESTAMPTZ
@@ -157,14 +185,47 @@ class Database:
                 """
             )
 
-    async def ensure_user(self, user_id: int) -> None:
+    async def get_or_create_onboarding_state(
+        self, user_id: int
+    ) -> tuple[bool, list[str]]:
         async with self.connection() as conn:
             await conn.execute(
                 "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
                 user_id,
             )
+            row = await conn.fetchrow(
+                "SELECT onboarding_done, onboarding_links FROM users WHERE user_id = $1",
+                user_id,
+            )
+            if not row:
+                return False, []
+            return bool(row["onboarding_done"]), list(row["onboarding_links"] or [])
 
-    async def get_user_stats(self, user_id: int) -> dict[str, int]:
+    async def save_onboarding_links(self, user_id: int, links: list[str]) -> None:
+        async with self.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET onboarding_links = $2
+                WHERE user_id = $1
+                """,
+                user_id,
+                links,
+            )
+
+    async def complete_onboarding(self, user_id: int) -> None:
+        async with self.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE users
+                SET onboarding_done = TRUE,
+                    onboarding_links = '{}'
+                WHERE user_id = $1
+                """,
+                user_id,
+            )
+
+    async def get_user_stats(self, user_id: int) -> dict[str, Any]:
         async with self.connection() as conn:
             await conn.execute(
                 "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
@@ -176,6 +237,7 @@ class Database:
                     u.balance_hundredths,
                     u.completed_count,
                     u.revoked_count,
+                    u.onboarding_done,
                     COALESCE((
                         SELECT COUNT(*)
                         FROM withdrawals w
@@ -190,6 +252,7 @@ class Database:
                 "balance_hundredths": 0,
                 "completed_count": 0,
                 "revoked_count": 0,
+                "onboarding_done": False,
                 "pending_withdrawals": 0,
             }
 
@@ -242,9 +305,13 @@ class Database:
             )
             return [dict(r) for r in rows]
 
-    async def apply_check_results(
+    async def apply_check_results_and_fetch(
         self, user_id: int, checked_sponsors: list[dict[str, Any]]
-    ) -> tuple[int, int, int]:
+    ) -> tuple[int, int, int, list[dict[str, Any]], int]:
+        """
+        За одно подключение применяет результаты проверки и возвращает:
+        (credited_total, credited_count, not_counted_count, remaining_tasks, balance_hundredths).
+        """
         credited_total = 0
         credited_count = 0
         not_counted_count = 0
@@ -296,7 +363,27 @@ class Database:
                         )
                         not_counted_count += 1
 
-        return credited_total, credited_count, not_counted_count
+            remaining_rows = await conn.fetch(
+                """
+                SELECT link, reward_hundredths
+                FROM user_tasks
+                WHERE user_id = $1 AND status = 'pending'
+                ORDER BY id ASC
+                """,
+                user_id,
+            )
+            balance = await conn.fetchval(
+                "SELECT balance_hundredths FROM users WHERE user_id = $1",
+                user_id,
+            )
+
+        return (
+            credited_total,
+            credited_count,
+            not_counted_count,
+            [dict(r) for r in remaining_rows],
+            int(balance or 0),
+        )
 
     async def revoke_paid_task(self, user_id: int, offer_link: str) -> int:
         async with self.connection() as conn:
@@ -329,10 +416,6 @@ class Database:
     async def create_withdrawal(
         self, user_id: int, username: str, gift: GiftItem
     ) -> dict[str, Any] | None:
-        """
-        Атомарно списывает стоимость подарка с баланса и создаёт заявку со статусом pending.
-        Возвращает словарь заявки или None, если недостаточно звёзд.
-        """
         cost_hundredths = gift.stars * 100
         async with self.connection() as conn:
             async with conn.transaction():
@@ -478,7 +561,7 @@ class PiarFlowClient:
         return data.get("sponsors", [])
 
 
-# --- Клавиатуры ---
+# --- Клавиатуры и тексты ---
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
@@ -487,6 +570,39 @@ def main_menu_kb() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def onboarding_text(count: int) -> str:
+    return (
+        f"💫 Для продолжения фарма звёзд, пожалуйста, выполни всего "
+        f"{count} {plural_tasks(count)} 🫶\n\n"
+        "<blockquote>"
+        "1️⃣ Подпишись на наших спонсоров (<b>это займёт 5 секунд</b>)\n"
+        "2️⃣ Жми кнопку «✅ Проверить подписку»"
+        "</blockquote>"
+    )
+
+
+def onboarding_kb(links: list[str]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for link in links:
+        row.append(InlineKeyboardButton(text="🧷 Подписаться", url=link))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="✅ Проверить подписку",
+                callback_data="check_onboarding",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def tasks_inline_kb(tasks: list[dict[str, Any]]) -> InlineKeyboardMarkup:
@@ -572,17 +688,130 @@ piarflow = PiarFlowClient(PIARFLOW_API_KEY)
 router = Router()
 
 
+async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
+    """
+    Проверяет, прошёл ли пользователь одноразовый старт.
+    Возвращает True, если доступ к боту уже открыт, иначе показывает задания на вход.
+    """
+    onboarding_done, saved_links = await db.get_or_create_onboarding_state(user.id)
+    if onboarding_done:
+        return True
+
+    links = saved_links
+    if not links:
+        try:
+            sponsors = await piarflow.get_sponsors(
+                user_id=user.id,
+                chat_id=message.chat.id,
+                max_sponsors=ONBOARDING_SPONSORS_COUNT,
+                first_name=user.first_name,
+                username=user.username,
+                language_code=user.language_code,
+                bio=None,
+            )
+            links = [
+                str(item["link"])
+                for item in sponsors
+                if item.get("status") != "subscribed"
+            ][:ONBOARDING_SPONSORS_COUNT]
+        except PiarFlowError as e:
+            if e.status_code == 404:
+                links = []
+            else:
+                logger.error("PiarFlow onboarding /sponsors error: %s", e)
+                await message.answer(
+                    "Не удалось загрузить задания для входа. Попробуйте нажать /start ещё раз."
+                )
+                return False
+
+        # Если PiarFlow не выдал спонсоров — сразу открываем доступ, чтобы не блокировать юзера
+        if not links:
+            await db.complete_onboarding(user.id)
+            return True
+
+        await db.save_onboarding_links(user.id, links)
+
+    await message.answer(
+        onboarding_text(len(links)),
+        parse_mode="HTML",
+        reply_markup=onboarding_kb(links),
+    )
+    return False
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     if not message.from_user:
         return
-    await db.ensure_user(message.from_user.id)
-    await message.answer(
-        "Привет! Подписывайся на спонсоров и обменивай звёзды на подарки Telegram 🎁\n\n"
-        "Нажми «🎯 Задания», чтобы получить доступные подписки.\n"
-        "⚠️ Не отписывайся от каналов — за отписку звёзды списываются автоматически.",
-        reply_markup=main_menu_kb(),
-    )
+    has_access = await send_onboarding_or_welcome(message, message.from_user)
+    if has_access:
+        await message.answer(WELCOME_TEXT, reply_markup=main_menu_kb())
+
+
+@router.callback_query(F.data == "check_onboarding")
+async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
+    user_id = callback.from_user.id
+    onboarding_done, links = await db.get_or_create_onboarding_state(user_id)
+
+    if onboarding_done:
+        await callback.answer("Доступ уже открыт!")
+        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
+        return
+
+    if not links:
+        await db.complete_onboarding(user_id)
+        await callback.answer("Доступ открыт!")
+        if callback.message:
+            try:
+                await callback.message.edit_text("✅ Доступ к боту открыт!")
+            except TelegramBadRequest:
+                pass
+        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
+        return
+
+    try:
+        checked = await piarflow.check_sponsors(user_id=user_id, links=links)
+    except PiarFlowError as e:
+        logger.error("PiarFlow onboarding /sponsors/check error: %s", e)
+        await callback.answer(
+            "Ошибка проверки. Попробуйте через пару секунд.", show_alert=True
+        )
+        return
+
+    status_map = {str(item["link"]): item.get("status") for item in checked}
+    remaining_links = [
+        link for link in links if status_map.get(link, "unsubscribed") == "unsubscribed"
+    ]
+
+    if remaining_links:
+        if len(remaining_links) != len(links):
+            await db.save_onboarding_links(user_id, remaining_links)
+            if callback.message:
+                try:
+                    await callback.message.edit_text(
+                        onboarding_text(len(remaining_links)),
+                        parse_mode="HTML",
+                        reply_markup=onboarding_kb(remaining_links),
+                    )
+                except TelegramBadRequest:
+                    pass
+        await callback.answer(
+            "❌ Вы подписались не на всех спонсоров! Подпишитесь на оставшиеся каналы и нажмите ещё раз.",
+            show_alert=True,
+        )
+        return
+
+    # Все подписки подтверждены — звёзды НЕ начисляем, только открываем доступ
+    await db.complete_onboarding(user_id)
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                "✅ Подписки подтверждены! Доступ к боту открыт."
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer("Доступ открыт!")
+    await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
 
 
 @router.message(F.text == "🎯 Задания")
@@ -590,6 +819,8 @@ async def handle_get_tasks(message: Message) -> None:
     if not message.from_user:
         return
     user = message.from_user
+    if not await send_onboarding_or_welcome(message, user):
+        return
 
     try:
         sponsors = await piarflow.get_sponsors(
@@ -658,11 +889,13 @@ async def handle_check_tasks(callback: CallbackQuery) -> None:
         )
         return
 
-    credited_total, credited_count, not_counted_count = await db.apply_check_results(
-        user_id, checked
-    )
-    remaining = await db.get_pending_tasks(user_id)
-    stats = await db.get_user_stats(user_id)
+    (
+        credited_total,
+        credited_count,
+        not_counted_count,
+        remaining,
+        balance_hundredths,
+    ) = await db.apply_check_results_and_fetch(user_id, checked)
 
     lines: list[str] = []
     if credited_count > 0:
@@ -678,9 +911,7 @@ async def handle_check_tasks(callback: CallbackQuery) -> None:
             f"⚠️ Не засчитано системой (истёк срок или лимит): <b>{not_counted_count}</b>"
         )
 
-    lines.append(
-        f"\n💰 Текущий баланс: <b>{format_stars(stats['balance_hundredths'])} ⭐</b>"
-    )
+    lines.append(f"\n💰 Текущий баланс: <b>{format_stars(balance_hundredths)} ⭐</b>")
 
     if remaining:
         lines.append(f"\nОсталось выполнить: <b>{len(remaining)}</b>")
@@ -706,6 +937,8 @@ async def handle_check_tasks(callback: CallbackQuery) -> None:
 @router.message(F.text == "💰 Баланс")
 async def handle_balance(message: Message) -> None:
     if not message.from_user:
+        return
+    if not await send_onboarding_or_welcome(message, message.from_user):
         return
     stats = await db.get_user_stats(message.from_user.id)
     extra = (
@@ -739,6 +972,8 @@ def _withdraw_menu_text(balance_hundredths: int, username: str | None) -> str:
 async def handle_withdraw(message: Message) -> None:
     if not message.from_user:
         return
+    if not await send_onboarding_or_welcome(message, message.from_user):
+        return
     stats = await db.get_user_stats(message.from_user.id)
     await message.answer(
         _withdraw_menu_text(stats["balance_hundredths"], message.from_user.username),
@@ -750,6 +985,9 @@ async def handle_withdraw(message: Message) -> None:
 @router.callback_query(F.data == "wd_menu")
 async def handle_withdraw_menu_cb(callback: CallbackQuery) -> None:
     stats = await db.get_user_stats(callback.from_user.id)
+    if not stats["onboarding_done"]:
+        await callback.answer("Сначала пройдите проверку через /start.", show_alert=True)
+        return
     if callback.message:
         try:
             await callback.message.edit_text(
@@ -781,6 +1019,10 @@ async def handle_withdraw_pick(callback: CallbackQuery) -> None:
         return
 
     stats = await db.get_user_stats(user.id)
+    if not stats["onboarding_done"]:
+        await callback.answer("Сначала пройдите проверку через /start.", show_alert=True)
+        return
+
     need_hundredths = gift.stars * 100
     if stats["balance_hundredths"] < need_hundredths:
         missing = format_stars(need_hundredths - stats["balance_hundredths"])
@@ -841,7 +1083,6 @@ async def handle_withdraw_confirm(callback: CallbackQuery, bot: Bot) -> None:
             pass
     await callback.answer("Заявка принята!")
 
-    # Уведомляем админа, если задан ADMIN_ID
     if ADMIN_ID:
         stats = await db.get_user_stats(user.id)
         try:
