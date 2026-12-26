@@ -504,6 +504,8 @@ class PiarFlowClient:
         self.api_key = api_key
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        import json
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -511,11 +513,17 @@ class PiarFlowClient:
         timeout = aiohttp.ClientTimeout(total=12)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             async with session.post(f"{self.BASE_URL}{path}", json=payload) as resp:
+                raw_text = await resp.text()
+                logger.info(
+                    "PiarFlow %s -> HTTP %s: %s",
+                    path,
+                    resp.status,
+                    raw_text[:1000],
+                )
                 try:
-                    data = await resp.json()
-                except aiohttp.ContentTypeError:
-                    text = await resp.text()
-                    raise PiarFlowError(resp.status, text or "Invalid JSON response")
+                    data = json.loads(raw_text)
+                except ValueError:
+                    raise PiarFlowError(resp.status, raw_text or "Invalid JSON response")
 
                 if resp.status >= 400 or data.get("status") == "error":
                     raise PiarFlowError(
