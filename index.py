@@ -1,5 +1,6 @@
 import asyncio
 import html
+import json
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ import aiohttp
 import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -38,7 +39,20 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 TELEGRAM_WEBHOOK_SECRET = os.environ["TELEGRAM_WEBHOOK_SECRET"]
 SETUP_SECRET = os.environ["SETUP_SECRET"]
 
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DEFAULT_ADMIN_IDS: set[int] = {6201473520}
+
+
+def _load_admin_ids() -> set[int]:
+    ids = set(DEFAULT_ADMIN_IDS)
+    raw = os.getenv("ADMIN_ID", "").strip()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+ADMIN_IDS: set[int] = _load_admin_ids()
 PIARFLOW_WITHOUT_TOKEN = os.getenv("PIARFLOW_WITHOUT_TOKEN", "0") == "1"
 MAX_SPONSORS_PER_REQUEST = 5
 ONBOARDING_SPONSORS_COUNT = 3
@@ -52,6 +66,10 @@ WELCOME_TEXT = (
     "Нажми «🎯 Задания», чтобы получить доступные подписки.\n"
     "⚠️ Не отписывайся от каналов — за отписку звёзды списываются автоматически."
 )
+
+
+def is_admin(user_id: int | None) -> bool:
+    return bool(user_id and user_id in ADMIN_IDS)
 
 
 # --- Каталог подарков ---
@@ -144,7 +162,6 @@ class Database:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
 
-                -- Существующим пользователям ставим TRUE, а новым по умолчанию FALSE
                 ALTER TABLE users
                     ADD COLUMN IF NOT EXISTS onboarding_done BOOLEAN NOT NULL DEFAULT TRUE;
                 ALTER TABLE users
@@ -184,6 +201,31 @@ class Database:
                     ON withdrawals (status, created_at);
                 """
             )
+
+    async def get_admin_stats(self) -> dict[str, int]:
+        async with self.connection() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM users) AS users_count,
+                    COALESCE((SELECT SUM(balance_hundredths) FROM users), 0) AS total_balance_hundredths,
+                    (SELECT COUNT(*) FROM user_tasks WHERE status = 'paid') AS paid_tasks_count,
+                    (SELECT COUNT(*) FROM withdrawals WHERE status = 'pending') AS pending_withdrawals_count
+                """
+            )
+            return {
+                "users_count": int(row["users_count"]) if row else 0,
+                "total_balance_hundredths": int(row["total_balance_hundredths"]) if row else 0,
+                "paid_tasks_count": int(row["paid_tasks_count"]) if row else 0,
+                "pending_withdrawals_count": int(row["pending_withdrawals_count"]) if row else 0,
+            }
+
+    async def reset_database(self) -> None:
+        async with self.connection() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "TRUNCATE TABLE withdrawals, user_tasks, users RESTART IDENTITY CASCADE"
+                )
 
     async def get_or_create_onboarding_state(
         self, user_id: int
@@ -308,10 +350,6 @@ class Database:
     async def apply_check_results_and_fetch(
         self, user_id: int, checked_sponsors: list[dict[str, Any]]
     ) -> tuple[int, int, int, list[dict[str, Any]], int]:
-        """
-        За одно подключение применяет результаты проверки и возвращает:
-        (credited_total, credited_count, not_counted_count, remaining_tasks, balance_hundredths).
-        """
         credited_total = 0
         credited_count = 0
         not_counted_count = 0
@@ -504,8 +542,6 @@ class PiarFlowClient:
         self.api_key = api_key
 
     async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        import json
-
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -570,13 +606,61 @@ class PiarFlowClient:
 
 
 # --- Клавиатуры и тексты ---
-def main_menu_kb() -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="🎯 Задания")],
-            [KeyboardButton(text="💰 Баланс"), KeyboardButton(text="🎁 Вывод")],
-        ],
-        resize_keyboard=True,
+def main_menu_kb(user_id: int | None = None) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="🎯 Задания")],
+        [KeyboardButton(text="💰 Баланс"), KeyboardButton(text="🎁 Вывод")],
+    ]
+    if is_admin(user_id):
+        rows.append([KeyboardButton(text="⚙️ Админ-панель")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+
+def admin_panel_text(stats: dict[str, int]) -> str:
+    return (
+        "⚙️ <b>Админ-панель</b>\n\n"
+        f"👥 Пользователей в БД: <b>{stats['users_count']}</b>\n"
+        f"💰 Общий баланс: <b>{format_stars(stats['total_balance_hundredths'])} ⭐</b>\n"
+        f"✅ Оплаченных заданий: <b>{stats['paid_tasks_count']}</b>\n"
+        f"⏳ Заявок на вывод (pending): <b>{stats['pending_withdrawals_count']}</b>"
+    )
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Обновить статистику",
+                    callback_data="adm_panel",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 Сбросить базу данных",
+                    callback_data="adm_reset_ask",
+                )
+            ],
+        ]
+    )
+
+
+def admin_reset_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Да, очистить всю БД",
+                    callback_data="adm_reset_confirm",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="adm_panel",
+                )
+            ],
+        ]
     )
 
 
@@ -697,10 +781,6 @@ router = Router()
 
 
 async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
-    """
-    Проверяет, прошёл ли пользователь одноразовый старт.
-    Возвращает True, если доступ к боту уже открыт, иначе показывает задания на вход.
-    """
     onboarding_done, saved_links = await db.get_or_create_onboarding_state(user.id)
     if onboarding_done:
         return True
@@ -732,7 +812,6 @@ async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
                 )
                 return False
 
-        # Если PiarFlow не выдал спонсоров — сразу открываем доступ, чтобы не блокировать юзера
         if not links:
             await db.complete_onboarding(user.id)
             return True
@@ -747,13 +826,99 @@ async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
     return False
 
 
+# --- Админ-панель ---
+@router.message(Command("admin"))
+@router.message(F.text == "⚙️ Админ-панель")
+async def cmd_admin_panel(message: Message) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    stats = await db.get_admin_stats()
+    await message.answer(
+        admin_panel_text(stats),
+        parse_mode="HTML",
+        reply_markup=admin_panel_kb(),
+    )
+
+
+@router.callback_query(F.data == "adm_panel")
+async def handle_admin_panel_cb(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    stats = await db.get_admin_stats()
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                admin_panel_text(stats),
+                parse_mode="HTML",
+                reply_markup=admin_panel_kb(),
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer("Обновлено")
+
+
+@router.callback_query(F.data == "adm_reset_ask")
+async def handle_admin_reset_ask(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                "⚠️ <b>Подтверждение сброса базы данных</b>\n\n"
+                "Будут безвозвратно удалены:\n"
+                "• все пользователи и их балансы\n"
+                "• история выполненных заданий\n"
+                "• все заявки на вывод\n\n"
+                "Вы действительно хотите полностью очистить БД?",
+                parse_mode="HTML",
+                reply_markup=admin_reset_confirm_kb(),
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm_reset_confirm")
+async def handle_admin_reset_confirm(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    await db.reset_database()
+    logger.warning("Database reset executed by admin %s", callback.from_user.id)
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                "✅ <b>База данных полностью очищена.</b>\n"
+                "Счётчики ID сброшены. При следующем /start все пользователи будут считаться новыми.",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="⬅️ В админ-панель",
+                                callback_data="adm_panel",
+                            )
+                        ]
+                    ]
+                ),
+            )
+        except TelegramBadRequest:
+            pass
+    await callback.answer("База данных сброшена!", show_alert=True)
+
+
+# --- Пользовательские хендлеры ---
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     if not message.from_user:
         return
     has_access = await send_onboarding_or_welcome(message, message.from_user)
     if has_access:
-        await message.answer(WELCOME_TEXT, reply_markup=main_menu_kb())
+        await message.answer(
+            WELCOME_TEXT, reply_markup=main_menu_kb(message.from_user.id)
+        )
 
 
 @router.callback_query(F.data == "check_onboarding")
@@ -763,7 +928,7 @@ async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
 
     if onboarding_done:
         await callback.answer("Доступ уже открыт!")
-        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
+        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb(user_id))
         return
 
     if not links:
@@ -774,7 +939,7 @@ async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
                 await callback.message.edit_text("✅ Доступ к боту открыт!")
             except TelegramBadRequest:
                 pass
-        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
+        await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb(user_id))
         return
 
     try:
@@ -809,7 +974,6 @@ async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
         )
         return
 
-    # Все подписки подтверждены — звёзды НЕ начисляем, только открываем доступ
     await db.complete_onboarding(user_id)
     if callback.message:
         try:
@@ -819,7 +983,7 @@ async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
         except TelegramBadRequest:
             pass
     await callback.answer("Доступ открыт!")
-    await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb())
+    await bot.send_message(user_id, WELCOME_TEXT, reply_markup=main_menu_kb(user_id))
 
 
 @router.message(F.text == "🎯 Задания")
@@ -1091,31 +1255,32 @@ async def handle_withdraw_confirm(callback: CallbackQuery, bot: Bot) -> None:
             pass
     await callback.answer("Заявка принята!")
 
-    if ADMIN_ID:
+    if ADMIN_IDS:
         stats = await db.get_user_stats(user.id)
-        try:
-            await asyncio.wait_for(
-                bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=(
-                        f"📥 <b>Новая заявка #{wd['id']}</b>\n\n"
-                        f"Подарок: <b>{gift.emoji} {gift.title} ({gift.stars} ⭐)</b>\n"
-                        f"Пользователь: @{html.escape(user.username)} (<code>{user.id}</code>)\n"
-                        f"Статистика: ✅ {stats['completed_count']} / 🔻 отписок: {stats['revoked_count']}\n\n"
-                        "Заявка уже в очереди для скрипта на ПК. При желании можно закрыть или отклонить вручную:"
+        for admin_id in ADMIN_IDS:
+            try:
+                await asyncio.wait_for(
+                    bot.send_message(
+                        chat_id=admin_id,
+                        text=(
+                            f"📥 <b>Новая заявка #{wd['id']}</b>\n\n"
+                            f"Подарок: <b>{gift.emoji} {gift.title} ({gift.stars} ⭐)</b>\n"
+                            f"Пользователь: @{html.escape(user.username)} (<code>{user.id}</code>)\n"
+                            f"Статистика: ✅ {stats['completed_count']} / 🔻 отписок: {stats['revoked_count']}\n\n"
+                            "Заявка уже в очереди для скрипта на ПК. При желании можно закрыть или отклонить вручную:"
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=admin_withdrawal_kb(int(wd["id"])),
                     ),
-                    parse_mode="HTML",
-                    reply_markup=admin_withdrawal_kb(int(wd["id"])),
-                ),
-                timeout=3.0,
-            )
-        except Exception as e:
-            logger.debug("Could not notify admin about withdrawal #%s: %s", wd["id"], e)
+                    timeout=3.0,
+                )
+            except Exception as e:
+                logger.debug("Could not notify admin %s about withdrawal #%s: %s", admin_id, wd["id"], e)
 
 
 @router.callback_query(F.data.startswith("adm_done:"))
 async def handle_admin_done(callback: CallbackQuery, bot: Bot) -> None:
-    if not ADMIN_ID or callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
@@ -1154,7 +1319,7 @@ async def handle_admin_done(callback: CallbackQuery, bot: Bot) -> None:
 
 @router.callback_query(F.data.startswith("adm_reject:"))
 async def handle_admin_reject(callback: CallbackQuery, bot: Bot) -> None:
-    if not ADMIN_ID or callback.from_user.id != ADMIN_ID:
+    if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
 
