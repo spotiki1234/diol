@@ -56,6 +56,7 @@ ADMIN_IDS: set[int] = _load_admin_ids()
 PIARFLOW_WITHOUT_TOKEN = os.getenv("PIARFLOW_WITHOUT_TOKEN", "0") == "1"
 MAX_SPONSORS_PER_REQUEST = 5
 ONBOARDING_SPONSORS_COUNT = 3
+RETENTION_DAYS = 7  # Срок обязательной подписки (7 дней)
 
 # Экономика: 50 звёзд = 76 ₽ (1.52 ₽ за звезду), пользователю идёт 80% (минус 20%)
 STAR_PRICE_RUB = Decimal("76") / Decimal("50")
@@ -64,7 +65,8 @@ USER_SHARE = Decimal("0.80")
 WELCOME_TEXT = (
     "Привет! Подписывайся на спонсоров и обменивай звёзды на подарки Telegram 🎁\n\n"
     "Нажми «🎯 Задания», чтобы получить доступные подписки.\n"
-    "⚠️ Не отписывайся от каналов — за отписку звёзды списываются автоматически."
+    f"⚠️ Не отписывайся от каналов в течение {RETENTION_DAYS} дней — "
+    "за отписку награда списывается, а доступ к боту приостанавливается."
 )
 
 
@@ -169,16 +171,37 @@ class Database:
                 ALTER TABLE users
                     ADD COLUMN IF NOT EXISTS onboarding_links TEXT[] NOT NULL DEFAULT '{}';
 
+                CREATE TABLE IF NOT EXISTS user_onboarding_sponsors (
+                    id BIGSERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    link TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', -- pending | subscribed | unsubscribed | not_counted
+                    subscribed_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (user_id, link)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_onboarding_sponsors_lookup
+                    ON user_onboarding_sponsors (user_id, status);
+
                 CREATE TABLE IF NOT EXISTS user_tasks (
                     id BIGSERIAL PRIMARY KEY,
                     user_id BIGINT NOT NULL,
                     link TEXT NOT NULL,
                     reward_hundredths INTEGER NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending',
+                    paid_at TIMESTAMPTZ,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     UNIQUE (user_id, link)
                 );
+
+                ALTER TABLE user_tasks
+                    ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ;
+
+                UPDATE user_tasks
+                SET paid_at = updated_at
+                WHERE status = 'paid' AND paid_at IS NULL;
 
                 CREATE INDEX IF NOT EXISTS idx_user_tasks_lookup
                     ON user_tasks (user_id, status);
@@ -224,48 +247,113 @@ class Database:
         async with self.connection() as conn:
             async with conn.transaction():
                 await conn.execute(
-                    "TRUNCATE TABLE withdrawals, user_tasks, users RESTART IDENTITY CASCADE"
+                    "TRUNCATE TABLE withdrawals, user_tasks, user_onboarding_sponsors, users RESTART IDENTITY CASCADE"
                 )
 
     async def get_or_create_onboarding_state(
         self, user_id: int
-    ) -> tuple[bool, list[str]]:
+    ) -> tuple[bool, list[str], bool]:
+        """
+        Возвращает (onboarding_done, pending_or_unsubscribed_links, is_resubscribe).
+        """
         async with self.connection() as conn:
             await conn.execute(
                 "INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
                 user_id,
             )
-            row = await conn.fetchrow(
-                "SELECT onboarding_done, onboarding_links FROM users WHERE user_id = $1",
+            done = await conn.fetchval(
+                "SELECT onboarding_done FROM users WHERE user_id = $1",
                 user_id,
             )
-            if not row:
-                return False, []
-            return bool(row["onboarding_done"]), list(row["onboarding_links"] or [])
+            if done:
+                return True, [], False
+
+            rows = await conn.fetch(
+                """
+                SELECT link, status
+                FROM user_onboarding_sponsors
+                WHERE user_id = $1 AND status IN ('pending', 'unsubscribed')
+                ORDER BY id ASC
+                """,
+                user_id,
+            )
+            links = [str(r["link"]) for r in rows]
+            is_resubscribe = any(r["status"] == "unsubscribed" for r in rows)
+            return False, links, is_resubscribe
 
     async def save_onboarding_links(self, user_id: int, links: list[str]) -> None:
         async with self.connection() as conn:
-            await conn.execute(
-                """
-                UPDATE users
-                SET onboarding_links = $2
-                WHERE user_id = $1
-                """,
-                user_id,
-                links,
-            )
+            async with conn.transaction():
+                for link in links:
+                    await conn.execute(
+                        """
+                        INSERT INTO user_onboarding_sponsors (user_id, link, status)
+                        VALUES ($1, $2, 'pending')
+                        ON CONFLICT (user_id, link) DO UPDATE SET
+                            status = CASE
+                                WHEN user_onboarding_sponsors.status = 'subscribed' THEN 'subscribed'
+                                ELSE 'pending'
+                            END
+                        """,
+                        user_id,
+                        link,
+                    )
 
     async def complete_onboarding(self, user_id: int) -> None:
         async with self.connection() as conn:
             await conn.execute(
-                """
-                UPDATE users
-                SET onboarding_done = TRUE,
-                    onboarding_links = '{}'
-                WHERE user_id = $1
-                """,
+                "UPDATE users SET onboarding_done = TRUE WHERE user_id = $1",
                 user_id,
             )
+
+    async def apply_onboarding_check(
+        self, user_id: int, checked_links: list[str], status_map: dict[str, Any]
+    ) -> list[str]:
+        """
+        Обновляет статусы стартовых спонсоров после проверки в PiarFlow.
+        Возвращает список оставшихся неподписанных ссылок (пустой список = доступ открыт).
+        """
+        async with self.connection() as conn:
+            async with conn.transaction():
+                for link in checked_links:
+                    st = status_map.get(link, "unsubscribed")
+                    if st == "subscribed":
+                        await conn.execute(
+                            """
+                            UPDATE user_onboarding_sponsors
+                            SET status = 'subscribed', subscribed_at = NOW()
+                            WHERE user_id = $1 AND link = $2
+                            """,
+                            user_id,
+                            link,
+                        )
+                    elif st == "not_counted":
+                        await conn.execute(
+                            """
+                            UPDATE user_onboarding_sponsors
+                            SET status = 'not_counted'
+                            WHERE user_id = $1 AND link = $2
+                            """,
+                            user_id,
+                            link,
+                        )
+
+                remaining_rows = await conn.fetch(
+                    """
+                    SELECT link
+                    FROM user_onboarding_sponsors
+                    WHERE user_id = $1 AND status IN ('pending', 'unsubscribed')
+                    ORDER BY id ASC
+                    """,
+                    user_id,
+                )
+                remaining = [str(r["link"]) for r in remaining_rows]
+                if not remaining:
+                    await conn.execute(
+                        "UPDATE users SET onboarding_done = TRUE WHERE user_id = $1",
+                        user_id,
+                    )
+                return remaining
 
     async def get_user_stats(self, user_id: int) -> dict[str, Any]:
         async with self.connection() as conn:
@@ -319,11 +407,12 @@ class Database:
 
                     await conn.execute(
                         """
-                        INSERT INTO user_tasks (user_id, link, reward_hundredths, status)
-                        VALUES ($1, $2, $3, 'pending')
+                        INSERT INTO user_tasks (user_id, link, reward_hundredths, status, paid_at)
+                        VALUES ($1, $2, $3, 'pending', NULL)
                         ON CONFLICT (user_id, link) DO UPDATE SET
                             reward_hundredths = EXCLUDED.reward_hundredths,
                             status = 'pending',
+                            paid_at = NULL,
                             updated_at = NOW()
                         WHERE user_tasks.status <> 'paid'
                         """,
@@ -334,8 +423,16 @@ class Database:
                     saved.append({"link": link, "reward_hundredths": reward_hundredths})
         return saved
 
-    async def get_pending_tasks(self, user_id: int) -> list[dict[str, Any]]:
+    async def get_pending_tasks_with_access(
+        self, user_id: int
+    ) -> tuple[bool, list[dict[str, Any]]]:
         async with self.connection() as conn:
+            done = await conn.fetchval(
+                "SELECT onboarding_done FROM users WHERE user_id = $1",
+                user_id,
+            )
+            if not done:
+                return False, []
             rows = await conn.fetch(
                 """
                 SELECT link, reward_hundredths
@@ -345,7 +442,7 @@ class Database:
                 """,
                 user_id,
             )
-            return [dict(r) for r in rows]
+            return True, [dict(r) for r in rows]
 
     async def apply_check_results_and_fetch(
         self, user_id: int, checked_sponsors: list[dict[str, Any]]
@@ -368,7 +465,7 @@ class Database:
                         reward = await conn.fetchval(
                             """
                             UPDATE user_tasks
-                            SET status = 'paid', updated_at = NOW()
+                            SET status = 'paid', paid_at = NOW(), updated_at = NOW()
                             WHERE user_id = $1 AND link = $2 AND status = 'pending'
                             RETURNING reward_hundredths
                             """,
@@ -423,52 +520,113 @@ class Database:
             int(balance or 0),
         )
 
-    async def revoke_paid_task(self, user_id: int, offer_link: str) -> int:
+    async def process_unsubscribe(
+        self, user_id: int, offer_link: str
+    ) -> dict[str, Any]:
+        """
+        Обрабатывает отписку из вебхука PiarFlow с учётом 7-дневного окна:
+        1) Стартовые спонсоры: если отписка раньше 7 дней — снимает доступ и возвращает ссылку в обязательные.
+        2) Оплаченные задания: если отписка раньше 7 дней — списывает награду с баланса.
+        """
+        onboarding_revoked = False
+        onboarding_pending_links: list[str] = []
+        revoked_stars_hundredths = 0
+
         async with self.connection() as conn:
             async with conn.transaction():
+                ob_id = await conn.fetchval(
+                    """
+                    UPDATE user_onboarding_sponsors
+                    SET status = 'unsubscribed'
+                    WHERE user_id = $1
+                      AND link = $2
+                      AND status = 'subscribed'
+                      AND subscribed_at >= NOW() - make_interval(days => $3)
+                    RETURNING id
+                    """,
+                    user_id,
+                    offer_link,
+                    RETENTION_DAYS,
+                )
+                if ob_id:
+                    onboarding_revoked = True
+                    await conn.execute(
+                        "UPDATE users SET onboarding_done = FALSE WHERE user_id = $1",
+                        user_id,
+                    )
+                    rows = await conn.fetch(
+                        """
+                        SELECT link
+                        FROM user_onboarding_sponsors
+                        WHERE user_id = $1 AND status IN ('pending', 'unsubscribed')
+                        ORDER BY id ASC
+                        """,
+                        user_id,
+                    )
+                    onboarding_pending_links = [str(r["link"]) for r in rows]
+
                 reward = await conn.fetchval(
                     """
                     UPDATE user_tasks
                     SET status = 'revoked', updated_at = NOW()
-                    WHERE user_id = $1 AND link = $2 AND status = 'paid'
+                    WHERE user_id = $1
+                      AND link = $2
+                      AND status = 'paid'
+                      AND COALESCE(paid_at, updated_at) >= NOW() - make_interval(days => $3)
                     RETURNING reward_hundredths
                     """,
                     user_id,
                     offer_link,
+                    RETENTION_DAYS,
                 )
-                if not reward or reward <= 0:
-                    return 0
+                if reward and reward > 0:
+                    await conn.execute(
+                        """
+                        UPDATE users
+                        SET balance_hundredths = GREATEST(0, balance_hundredths - $1),
+                            revoked_count = revoked_count + 1
+                        WHERE user_id = $2
+                        """,
+                        reward,
+                        user_id,
+                    )
+                    revoked_stars_hundredths = int(reward)
 
-                await conn.execute(
-                    """
-                    UPDATE users
-                    SET balance_hundredths = GREATEST(0, balance_hundredths - $1),
-                        revoked_count = revoked_count + 1
-                    WHERE user_id = $2
-                    """,
-                    reward,
-                    user_id,
-                )
-                return int(reward)
+        return {
+            "onboarding_revoked": onboarding_revoked,
+            "onboarding_pending_links": onboarding_pending_links,
+            "revoked_stars_hundredths": revoked_stars_hundredths,
+        }
 
     async def create_withdrawal(
         self, user_id: int, username: str, gift: GiftItem
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """
+        Возвращает (withdrawal_dict, error_code).
+        error_code: 'onboarding_required' | 'insufficient_balance' | None
+        """
         cost_hundredths = gift.stars * 100
         async with self.connection() as conn:
             async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT balance_hundredths, onboarding_done FROM users WHERE user_id = $1 FOR UPDATE",
+                    user_id,
+                )
+                if not row or not row["onboarding_done"]:
+                    return None, "onboarding_required"
+                if int(row["balance_hundredths"]) < cost_hundredths:
+                    return None, "insufficient_balance"
+
                 new_balance = await conn.fetchval(
                     """
                     UPDATE users
                     SET balance_hundredths = balance_hundredths - $1
-                    WHERE user_id = $2 AND balance_hundredths >= $1
+                    WHERE user_id = $2
                     RETURNING balance_hundredths
                     """,
                     cost_hundredths,
                     user_id,
                 )
-                if new_balance is None:
-                    return None
 
                 wd = await conn.fetchrow(
                     """
@@ -485,7 +643,7 @@ class Database:
                 )
                 result = dict(wd)
                 result["new_balance_hundredths"] = int(new_balance)
-                return result
+                return result, None
 
     async def mark_withdrawal_sent_manual(self, wd_id: int) -> dict[str, Any] | None:
         async with self.connection() as conn:
@@ -664,13 +822,25 @@ def admin_reset_confirm_kb() -> InlineKeyboardMarkup:
     )
 
 
-def onboarding_text(count: int) -> str:
+def onboarding_text(count: int, *, is_resubscribe: bool = False) -> str:
+    if is_resubscribe:
+        header = (
+            f"⚠️ Вы отписались от обязательного спонсора раньше чем через {RETENTION_DAYS} дней — "
+            "доступ к боту приостановлен!\n\n"
+            f"Подпишитесь обратно ({count} {plural_tasks(count)}), чтобы продолжить фарм звёзд:"
+        )
+    else:
+        header = (
+            f"💫 Для продолжения фарма звёзд, пожалуйста, выполни всего "
+            f"{count} {plural_tasks(count)} 🫶"
+        )
+
     return (
-        f"💫 Для продолжения фарма звёзд, пожалуйста, выполни всего "
-        f"{count} {plural_tasks(count)} 🫶\n\n"
+        f"{header}\n\n"
         "<blockquote>"
         "1️⃣ Подпишись на наших спонсоров (<b>это займёт 5 секунд</b>)\n"
-        "2️⃣ Жми кнопку «✅ Проверить подписку»"
+        "2️⃣ Жми кнопку «✅ Проверить подписку»\n"
+        f"⏳ Не отписывайся в течение <b>{RETENTION_DAYS} дней</b>"
         "</blockquote>"
     )
 
@@ -781,7 +951,9 @@ router = Router()
 
 
 async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
-    onboarding_done, saved_links = await db.get_or_create_onboarding_state(user.id)
+    onboarding_done, saved_links, is_resubscribe = (
+        await db.get_or_create_onboarding_state(user.id)
+    )
     if onboarding_done:
         return True
 
@@ -819,7 +991,7 @@ async def send_onboarding_or_welcome(message: Message, user: User) -> bool:
         await db.save_onboarding_links(user.id, links)
 
     await message.answer(
-        onboarding_text(len(links)),
+        onboarding_text(len(links), is_resubscribe=is_resubscribe),
         parse_mode="HTML",
         reply_markup=onboarding_kb(links),
     )
@@ -869,7 +1041,7 @@ async def handle_admin_reset_ask(callback: CallbackQuery) -> None:
                 "⚠️ <b>Подтверждение сброса базы данных</b>\n\n"
                 "Будут безвозвратно удалены:\n"
                 "• все пользователи и их балансы\n"
-                "• история выполненных заданий\n"
+                "• история стартовых и платных заданий\n"
                 "• все заявки на вывод\n\n"
                 "Вы действительно хотите полностью очистить БД?",
                 parse_mode="HTML",
@@ -924,7 +1096,9 @@ async def cmd_start(message: Message) -> None:
 @router.callback_query(F.data == "check_onboarding")
 async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
     user_id = callback.from_user.id
-    onboarding_done, links = await db.get_or_create_onboarding_state(user_id)
+    onboarding_done, links, is_resubscribe = (
+        await db.get_or_create_onboarding_state(user_id)
+    )
 
     if onboarding_done:
         await callback.answer("Доступ уже открыт!")
@@ -952,33 +1126,29 @@ async def handle_check_onboarding(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     status_map = {str(item["link"]): item.get("status") for item in checked}
-    remaining_links = [
-        link for link in links if status_map.get(link, "unsubscribed") == "unsubscribed"
-    ]
+    remaining_links = await db.apply_onboarding_check(user_id, links, status_map)
 
     if remaining_links:
-        if len(remaining_links) != len(links):
-            await db.save_onboarding_links(user_id, remaining_links)
-            if callback.message:
-                try:
-                    await callback.message.edit_text(
-                        onboarding_text(len(remaining_links)),
-                        parse_mode="HTML",
-                        reply_markup=onboarding_kb(remaining_links),
-                    )
-                except TelegramBadRequest:
-                    pass
+        if len(remaining_links) != len(links) and callback.message:
+            try:
+                await callback.message.edit_text(
+                    onboarding_text(len(remaining_links), is_resubscribe=is_resubscribe),
+                    parse_mode="HTML",
+                    reply_markup=onboarding_kb(remaining_links),
+                )
+            except TelegramBadRequest:
+                pass
         await callback.answer(
             "❌ Вы подписались не на всех спонсоров! Подпишитесь на оставшиеся каналы и нажмите ещё раз.",
             show_alert=True,
         )
         return
 
-    await db.complete_onboarding(user_id)
     if callback.message:
         try:
             await callback.message.edit_text(
-                "✅ Подписки подтверждены! Доступ к боту открыт."
+                f"✅ Подписки подтверждены! Доступ к боту открыт.\n"
+                f"Не отписывайтесь от спонсоров в течение {RETENTION_DAYS} дней."
             )
         except TelegramBadRequest:
             pass
@@ -1036,7 +1206,8 @@ async def handle_get_tasks(message: Message) -> None:
     await message.answer(
         f"Доступно заданий: <b>{len(available_tasks)}</b>\n"
         f"Можно заработать: <b>+{format_stars(total_possible)} ⭐</b>\n\n"
-        "Подпишитесь на каналы ниже и нажмите «✅ Проверить подписки»:",
+        f"Подпишитесь на каналы ниже и нажмите «✅ Проверить подписки».\n"
+        f"⚠️ Не отписывайтесь в течение <b>{RETENTION_DAYS} дней</b> — иначе награда спишется.",
         parse_mode="HTML",
         reply_markup=tasks_inline_kb(available_tasks),
     )
@@ -1045,7 +1216,14 @@ async def handle_get_tasks(message: Message) -> None:
 @router.callback_query(F.data == "check_tasks")
 async def handle_check_tasks(callback: CallbackQuery) -> None:
     user_id = callback.from_user.id
-    pending = await db.get_pending_tasks(user_id)
+    has_access, pending = await db.get_pending_tasks_with_access(user_id)
+
+    if not has_access:
+        await callback.answer(
+            "Доступ приостановлен: сначала подпишитесь на обязательных спонсоров через /start.",
+            show_alert=True,
+        )
+        return
 
     if not pending:
         await callback.answer("Нет активных заданий для проверки.", show_alert=True)
@@ -1158,7 +1336,10 @@ async def handle_withdraw(message: Message) -> None:
 async def handle_withdraw_menu_cb(callback: CallbackQuery) -> None:
     stats = await db.get_user_stats(callback.from_user.id)
     if not stats["onboarding_done"]:
-        await callback.answer("Сначала пройдите проверку через /start.", show_alert=True)
+        await callback.answer(
+            "Доступ приостановлен: подпишитесь на обязательных спонсоров через /start.",
+            show_alert=True,
+        )
         return
     if callback.message:
         try:
@@ -1192,7 +1373,10 @@ async def handle_withdraw_pick(callback: CallbackQuery) -> None:
 
     stats = await db.get_user_stats(user.id)
     if not stats["onboarding_done"]:
-        await callback.answer("Сначала пройдите проверку через /start.", show_alert=True)
+        await callback.answer(
+            "Доступ приостановлен: подпишитесь на обязательных спонсоров через /start.",
+            show_alert=True,
+        )
         return
 
     need_hundredths = gift.stars * 100
@@ -1236,7 +1420,13 @@ async def handle_withdraw_confirm(callback: CallbackQuery, bot: Bot) -> None:
         )
         return
 
-    wd = await db.create_withdrawal(user.id, user.username, gift)
+    wd, err = await db.create_withdrawal(user.id, user.username, gift)
+    if err == "onboarding_required":
+        await callback.answer(
+            "Доступ приостановлен: сначала подпишитесь на обязательных спонсоров через /start.",
+            show_alert=True,
+        )
+        return
     if not wd:
         await callback.answer("Недостаточно звёзд на балансе.", show_alert=True)
         return
@@ -1275,7 +1465,12 @@ async def handle_withdraw_confirm(callback: CallbackQuery, bot: Bot) -> None:
                     timeout=3.0,
                 )
             except Exception as e:
-                logger.debug("Could not notify admin %s about withdrawal #%s: %s", admin_id, wd["id"], e)
+                logger.debug(
+                    "Could not notify admin %s about withdrawal #%s: %s",
+                    admin_id,
+                    wd["id"],
+                    e,
+                )
 
 
 @router.callback_query(F.data.startswith("adm_done:"))
@@ -1287,7 +1482,9 @@ async def handle_admin_done(callback: CallbackQuery, bot: Bot) -> None:
     wd_id = int(callback.data.split(":", 1)[1])
     wd = await db.mark_withdrawal_sent_manual(wd_id)
     if not wd:
-        await callback.answer("Заявка уже обработана или отправляется скриптом.", show_alert=True)
+        await callback.answer(
+            "Заявка уже обработана или отправляется скриптом.", show_alert=True
+        )
         return
 
     if callback.message:
@@ -1440,23 +1637,38 @@ async def piarflow_webhook(request: Request) -> dict[str, bool]:
         except (KeyError, TypeError, ValueError):
             raise HTTPException(status_code=400, detail="Missing required fields")
 
-        revoked = await db.revoke_paid_task(tg_user_id, offer_link)
-        if revoked > 0:
+        res = await db.process_unsubscribe(tg_user_id, offer_link)
+        need_notify = res["onboarding_revoked"] or res["revoked_stars_hundredths"] > 0
+
+        if need_notify:
             bot = Bot(token=BOT_TOKEN)
             try:
-                await asyncio.wait_for(
-                    bot.send_message(
-                        chat_id=tg_user_id,
-                        text=(
-                            f"🔻 Вы отписались от спонсора — с баланса списано "
-                            f"<b>{format_stars(revoked)} ⭐</b>."
+                if res["revoked_stars_hundredths"] > 0:
+                    await asyncio.wait_for(
+                        bot.send_message(
+                            chat_id=tg_user_id,
+                            text=(
+                                f"🔻 Вы отписались от спонсора раньше чем через {RETENTION_DAYS} дней — "
+                                f"с баланса списано <b>{format_stars(res['revoked_stars_hundredths'])} ⭐</b>."
+                            ),
+                            parse_mode="HTML",
                         ),
-                        parse_mode="HTML",
-                    ),
-                    timeout=3.0,
-                )
+                        timeout=3.0,
+                    )
+
+                if res["onboarding_revoked"] and res["onboarding_pending_links"]:
+                    links = res["onboarding_pending_links"]
+                    await asyncio.wait_for(
+                        bot.send_message(
+                            chat_id=tg_user_id,
+                            text=onboarding_text(len(links), is_resubscribe=True),
+                            parse_mode="HTML",
+                            reply_markup=onboarding_kb(links),
+                        ),
+                        timeout=3.0,
+                    )
             except Exception as e:
-                logger.debug("Could not notify user %s: %s", tg_user_id, e)
+                logger.debug("Could not notify user %s about unsubscribe: %s", tg_user_id, e)
             finally:
                 await bot.session.close()
 
